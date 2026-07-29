@@ -390,7 +390,7 @@ calls; administrators are not checked.
 | Route | Endpoint taken from |
 |---|---|
 | `POST /gateway/{endpoint}/mlflow/invocations` | the path |
-| `POST /gateway/mlflow/v1/chat/completions`, `/gateway/openai/v1/chat/completions`, `/gateway/openai/v1/embeddings`, `/gateway/openai/v1/responses`, `/gateway/anthropic/v1/messages`, `/gateway/typesafe/v1/systemone` (MLflow 3.17+) | `model` in the request body |
+| `POST /gateway/mlflow/v1/chat/completions`, `/gateway/openai/v1/chat/completions`, `/gateway/openai/v1/embeddings`, `/gateway/openai/v1/responses`, `/gateway/openai/v1/responses/compact`, `/gateway/anthropic/v1/messages`, `/gateway/typesafe/v1/systemone` (MLflow 3.17+) | `model` in the request body |
 | `POST /gateway/gemini/v1beta/models/{endpoint}:generateContent`, `:streamGenerateContent` | the path |
 | `POST /gateway/proxy/{endpoint}/{provider-path}` | the path — the body is forwarded to the provider unread |
 
@@ -422,7 +422,8 @@ invocations route with the caller's `Authorization`; on a passthrough or proxy r
 gone, so such a guardrail rejects the request. Use the invocations or MLflow chat route for
 endpoints with sanitize guardrails. A client that sends its own provider key in `Authorization`
 (some CLI tools do) cannot use that key through this plugin, which reads `Authorization` as its own
-credential.
+credential — except on an endpoint listed in `OIDC_GATEWAY_END_USER_AUTH_ENDPOINTS`, called with no
+OIDC identity (see [End-user-authenticated endpoints](#end-user-authenticated-endpoints)).
 
 ## Job API
 
@@ -555,6 +556,31 @@ Admins receive both responses unchanged. **Configuration writes stay admin-only:
 `POST`, `PUT`, `PATCH` and `DELETE` on either path return 403 for non-admins. MLflow registers
 these routes as `GET` only today; the write bindings exist so that a writer added by a future
 MLflow release is denied by default instead of being reachable by every authenticated user.
+
+### End-user-authenticated endpoints
+
+Endpoints named in `OIDC_GATEWAY_END_USER_AUTH_ENDPOINTS` are an exception to the model above. Coding agents such as the GitHub Copilot CLI hold their own upstream provider credentials and cannot perform an OIDC login, so calls to these endpoints are accepted without an OIDC session — and with no OIDC identity there is no user to evaluate a USE permission against.
+
+The list is therefore a trust boundary rather than a permission: anyone who can reach the server and present a recognised CLI `User-Agent` plus a provider credential may invoke those endpoints. Two limits apply:
+
+- Only gateway *invocation* routes are eligible. Gateway management APIs always require a full OIDC identity.
+- MLflow must recognise the caller's `User-Agent` as a CLI supplying its own credentials. It replaces the credential with the endpoint's configured server key for anyone else, so unrecognised callers are rejected with `401` instead of being served at the server key's expense.
+
+Such a call keeps its `Authorization` header, which carries the caller's provider credential, and loses only the session cookie (see [AI Gateway credentials](#ai-gateway-credentials)). Endpoints not on the list continue to require authentication and USE permission.
+
+#### Only list endpoints whose provider honours caller credentials
+
+Substituting the caller's credential for the endpoint's configured one is a per-provider behaviour in MLflow, not a gateway-wide guarantee. Only the OpenAI, OpenAI-compatible, Anthropic and Gemini header paths drop the server credential when the caller supplies its own, and Vertex AI overrides theirs to always authenticate with its Google credential. As of MLflow 3.18:
+
+| Provider | Listing it is |
+| --- | --- |
+| `openai`, `azure`, `anthropic`, `gemini`, `databricks`, `deepseek`, `groq`, `ollama`, `openrouter`, `xai` | Safe — the caller's credential replaces the server key |
+| `portkey` | **Unsafe** — it drops only `Authorization` while its own key rides in `x-portkey-api-key`, which is always sent |
+| `ai21labs`, `bedrock`, `cohere`, `huggingface-text-generation-inference`, `litellm`, `mistral`, `mlflow-model-serving`, `mosaicml`, `palm`, `togetherai`, `typesafe`, `vertex_ai` | **Unsafe** — caller credentials are ignored entirely |
+
+Listing an endpoint backed by an unsafe provider turns it into an unauthenticated proxy onto **your** credential: the call is admitted without an OIDC identity, then billed to the server-side key. `bedrock` bills the configured AWS account, `vertex_ai` the configured Google service account, and `mlflow-model-serving` has no credential at all, making the model server anonymously reachable.
+
+Verify the endpoint's provider before adding it to the list.
 
 ## MCP Server Registry
 

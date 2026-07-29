@@ -11,6 +11,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from mlflow_oidc_auth.config import config as app_config
+
+# A reverse proxy listed in TRUSTED_PROXIES, and a TestClient address inside it.
+_TRUSTED_PROXY_CIDR = "10.0.0.0/8"
+_TRUSTED_PROXY_CLIENT = ("10.0.0.5", 40000)
+
 # ---------------------------------------------------------------------------
 # Unit tests: _extract_gateway_endpoint_name
 # ---------------------------------------------------------------------------
@@ -80,6 +86,11 @@ class TestExtractGatewayEndpointName:
         """Test OpenAI responses passthrough."""
         result = self._extract("/gateway/openai/v1/responses", {"model": "gpt-4o"})
         assert result == "gpt-4o"
+
+    def test_responses_compact_openai(self):
+        """Test OpenAI compact responses passthrough."""
+        result = self._extract("/gateway/openai/v1/responses/compact", {"model": "ep"})
+        assert result == "ep"
 
     def test_anthropic_messages(self):
         """Test Anthropic messages passthrough."""
@@ -255,6 +266,22 @@ class TestGatewayValidator:
 
         result = await validator("user@example.com", request)
         assert result is False
+
+    @pytest.mark.asyncio
+    @patch("mlflow_oidc_auth.middleware.fastapi_permission_middleware.can_use_gateway_endpoint")
+    async def test_proxy_get_does_not_read_body(self, mock_can_use):
+        """Test GET proxy route resolves the endpoint from the URL without reading the body."""
+        mock_can_use.return_value = True
+        validator = self._get_gateway_validator("/gateway/proxy/my-endpoint/models")
+        request = MagicMock(spec=Request)
+        request.method = "GET"
+        request.json = AsyncMock(side_effect=AssertionError("body must not be read for GET"))
+        request.state = MagicMock()
+
+        result = await validator("user@example.com", request)
+        assert result is True
+        mock_can_use.assert_called_once_with("my-endpoint", "user@example.com")
+        request.json.assert_not_called()
 
     @pytest.mark.asyncio
     @patch("mlflow_oidc_auth.middleware.fastapi_permission_middleware.can_use_gateway_endpoint")
@@ -450,13 +477,17 @@ class TestMCPServerRegistryThroughTheMiddleware:
 # ---------------------------------------------------------------------------
 
 
-def _create_app_with_auth(username=None, is_admin=False, workspace=None):
+def _create_app_with_auth(username=None, is_admin=False, workspace=None, with_proxy_headers=False):
     """Create a test FastAPI app with auth context and permission middleware.
 
     Starlette ``@app.middleware("http")`` uses LIFO ordering: the last middleware
     registered wraps the outermost layer and runs first.  We must register the
     permission middleware FIRST, then the auth-context middleware, so that
     auth context is set before the permission middleware reads it.
+
+    ``with_proxy_headers`` adds the real ``ProxyHeadersMiddleware`` outermost, reproducing the
+    production order ProxyHeaders → Auth → Permission; it honours forwarded headers only from
+    ``TRUSTED_PROXIES``.
     """
     from mlflow_oidc_auth.entities.auth_context import AUTH_CONTEXT_KEY, AuthContext
     from mlflow_oidc_auth.middleware.fastapi_permission_middleware import (
@@ -468,6 +499,21 @@ def _create_app_with_auth(username=None, is_admin=False, workspace=None):
     @app.get("/gateway/{endpoint_name}/mlflow/invocations")
     async def gateway_invocations(endpoint_name: str):
         return {"endpoint": endpoint_name}
+
+    @app.get("/gateway/proxy/{endpoint_name}/user-agent")
+    async def gateway_proxy_user_agent(endpoint_name: str, request: Request):
+        return {
+            "endpoint": endpoint_name,
+            "user_agents": request.headers.getlist("user-agent"),
+        }
+
+    @app.get("/gateway/proxy/{endpoint_name}/{path:path}")
+    async def gateway_proxy(endpoint_name: str, path: str):
+        return {"endpoint": endpoint_name, "path": path}
+
+    @app.post("/gateway/openai/v1/chat/completions")
+    async def gateway_chat_completions(request: Request):
+        return {"cached_body": getattr(request.state, "cached_body", None)}
 
     @app.get("/v1/traces")
     async def otel_traces():
@@ -507,7 +553,7 @@ def _create_app_with_auth(username=None, is_admin=False, workspace=None):
     # Register permission middleware FIRST (will be inner)
     add_fastapi_permission_middleware(app)
 
-    # Register auth context SECOND (will be outer — runs first)
+    # Register auth context LAST (will be outer — runs first)
     if username is not None:
 
         @app.middleware("http")
@@ -516,6 +562,28 @@ def _create_app_with_auth(username=None, is_admin=False, workspace=None):
             request.state.is_admin = is_admin
             request.scope[AUTH_CONTEXT_KEY] = AuthContext(username=username, is_admin=is_admin, workspace=workspace)
             return await call_next(request)
+
+    else:
+
+        @app.middleware("http")
+        async def emulate_unauthenticated_auth_middleware(request: Request, call_next):
+            # Mirrors AuthMiddleware: admit credential-carrying gateway callers, recording
+            # the decision so the permission middleware can finish the check.
+            from mlflow_oidc_auth.middleware.route_path import routed_path
+            from mlflow_oidc_auth.utils.gateway_passthrough import (
+                GATEWAY_PASSTHROUGH_SCOPE_KEY,
+                allow_unauthenticated_gateway_call,
+            )
+
+            if allow_unauthenticated_gateway_call(routed_path(request.scope), request.headers):
+                request.scope[GATEWAY_PASSTHROUGH_SCOPE_KEY] = True
+
+            return await call_next(request)
+
+    if with_proxy_headers:
+        from mlflow_oidc_auth.middleware.proxy_headers_middleware import ProxyHeadersMiddleware
+
+        app.add_middleware(ProxyHeadersMiddleware)
 
     return app
 
@@ -686,6 +754,15 @@ class TestFastapiPermissionMiddlewareIntegration:
         client = TestClient(app)
         response = client.get("/gateway/my-ep/mlflow/invocations")
         assert response.status_code == 403
+
+    @patch("mlflow_oidc_auth.middleware.fastapi_permission_middleware.allow_unauthenticated_gateway_call")
+    def test_unauthenticated_gateway_passthrough_disabled_returns_401(self, mock_allow):
+        """Test that an unauthenticated gateway call is rejected when pass-through is off."""
+        mock_allow.return_value = False
+        app = self._create_app_with_middleware()
+        client = TestClient(app)
+        response = client.get("/gateway/proxy/my-ep/models")
+        assert response.status_code == 401
 
 
 # ---------------------------------------------------------------------------
@@ -1274,3 +1351,333 @@ class TestGatewayModelDiscovery:
         app.router.routes.insert(0, app.router.routes.pop())
         received = TestClient(app).get(_MODELS, headers={"Cookie": "s=x", "Authorization": "Bearer y"}).json()["headers"]
         assert "cookie" not in received and "authorization" not in received
+
+
+# ---------------------------------------------------------------------------
+# Integration tests: unauthenticated end-user-authenticated endpoint allowlist
+# ---------------------------------------------------------------------------
+
+
+def _config(endpoints):
+    """Build a config double exposing only the gateway allowlist."""
+    config_mock = MagicMock()
+    config_mock.OIDC_GATEWAY_END_USER_AUTH_ENDPOINTS = endpoints
+    return config_mock
+
+
+class TestUnauthenticatedGatewayAllowlist:
+    """Test the per-endpoint allowlist for callers with no OIDC identity."""
+
+    _CLI_HEADERS = {"user-agent": "claude-cli/1.0.99 (external, cli)", "Authorization": "Bearer upstream-token"}
+
+    def _client(self):
+        return TestClient(_create_app_with_auth(username=None))
+
+    def test_url_derived_listed_endpoint_passes(self):
+        """Test a listed URL-derived endpoint reaches the handler."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = self._client().get("/gateway/proxy/my-ep/models", headers=self._CLI_HEADERS)
+
+        assert response.status_code == 200
+        assert response.json() == {"endpoint": "my-ep", "path": "models"}
+
+    def test_admitted_call_keeps_provider_credential_and_drops_session_cookie(self):
+        """Test the caller's own provider credential reaches MLflow, but no plugin session does.
+
+        Authenticated gateway calls lose ``Authorization`` too (it is this plugin's credential
+        there); for a caller with no OIDC identity it is the provider credential being forwarded.
+        """
+        app = _create_app_with_auth(username=None)
+
+        @app.get("/gateway/proxy/{endpoint_name}/headers")
+        async def echo(request: Request):
+            return {"headers": dict(request.headers)}
+
+        app.router.routes.insert(0, app.router.routes.pop())
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = TestClient(app).get("/gateway/proxy/my-ep/headers", headers={**self._CLI_HEADERS, "Cookie": "session=x"})
+
+        assert response.status_code == 200
+        received = response.json()["headers"]
+        assert received["authorization"] == "Bearer upstream-token"
+        assert "cookie" not in received
+
+    def test_url_derived_unlisted_endpoint_returns_401(self):
+        """Test an unlisted URL-derived endpoint is rejected despite credentials."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = self._client().get("/gateway/proxy/other-ep/models", headers=self._CLI_HEADERS)
+
+        assert response.status_code == 401
+
+    def test_url_derived_listed_endpoint_without_credentials_returns_401(self):
+        """Test a listed endpoint still needs the caller's own credential header."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = self._client().get("/gateway/proxy/my-ep/models")
+
+        assert response.status_code == 401
+
+    def test_url_derived_empty_allowlist_returns_401(self):
+        """Test an empty allowlist rejects even a would-be listed endpoint."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config([])):
+            response = self._client().get("/gateway/proxy/my-ep/models", headers=self._CLI_HEADERS)
+
+        assert response.status_code == 401
+
+    def test_body_derived_listed_endpoint_passes_and_caches_body(self):
+        """Test a listed body-derived endpoint passes and leaves the body readable."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-model"])):
+            response = self._client().post(
+                "/gateway/openai/v1/chat/completions",
+                json={"model": "my-model"},
+                headers=self._CLI_HEADERS,
+            )
+
+        assert response.status_code == 200
+        assert response.json() == {"cached_body": {"model": "my-model"}}
+
+    def test_body_derived_unlisted_endpoint_returns_401(self):
+        """Test an unlisted body-derived endpoint is rejected despite credentials."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-model"])):
+            response = self._client().post(
+                "/gateway/openai/v1/chat/completions",
+                json={"model": "other-model"},
+                headers=self._CLI_HEADERS,
+            )
+
+        assert response.status_code == 401
+
+    def test_body_derived_listed_endpoint_without_credentials_returns_401(self):
+        """Test a listed body-derived endpoint still needs a credential header."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-model"])):
+            response = self._client().post("/gateway/openai/v1/chat/completions", json={"model": "my-model"})
+
+        assert response.status_code == 401
+
+    def test_body_derived_empty_allowlist_returns_401(self):
+        """Test an empty allowlist rejects a body-derived endpoint too."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config([])):
+            response = self._client().post(
+                "/gateway/openai/v1/chat/completions",
+                json={"model": "my-model"},
+                headers=self._CLI_HEADERS,
+            )
+
+        assert response.status_code == 401
+
+    @patch("mlflow_oidc_auth.middleware.fastapi_permission_middleware.can_use_gateway_endpoint")
+    def test_authenticated_user_still_needs_use_permission_on_listed_endpoint(self, mock_can_use):
+        """Test designation does not disable authorization for callers with an identity."""
+        mock_can_use.return_value = False
+        app = _create_app_with_auth(username="user@example.com", is_admin=False)
+        client = TestClient(app)
+
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = client.get("/gateway/proxy/my-ep/models", headers=self._CLI_HEADERS)
+
+        assert response.status_code == 403
+        mock_can_use.assert_called_once_with("my-ep", "user@example.com")
+
+
+# ---------------------------------------------------------------------------
+# Integration tests: the caller's User-Agent must reach MLflow unmodified
+# ---------------------------------------------------------------------------
+
+
+class TestClientUserAgentIsForwardedUnmodified:
+    """Test that admitted callers reach MLflow with their request unmodified."""
+
+    _CLI_HEADERS = {"user-agent": "claude-cli/1.0.99 (external, cli)", "Authorization": "Bearer upstream-token"}
+    _ODD_UA_HEADERS = {"user-agent": "weird-agent/9", "Authorization": "Bearer upstream-token"}
+
+    def _client(self, username=None, is_admin=False):
+        return TestClient(_create_app_with_auth(username=username, is_admin=is_admin))
+
+    def test_listed_endpoint_reaches_handler_with_user_agent_unmodified(self):
+        """Test an allowed unauthenticated call arrives upstream exactly as sent."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = self._client().get("/gateway/proxy/my-ep/user-agent", headers=self._CLI_HEADERS)
+
+        assert response.status_code == 200
+        assert response.json()["user_agents"] == [self._CLI_HEADERS["user-agent"]]
+
+    def test_unlisted_endpoint_returns_401_and_never_reaches_handler(self):
+        """Test an unlisted endpoint is rejected before the handler runs."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = self._client().get("/gateway/proxy/other-ep/user-agent", headers=self._CLI_HEADERS)
+
+        assert response.status_code == 401
+        assert "user_agents" not in response.json()
+
+    def test_unrecognised_user_agent_returns_401(self):
+        """Test a caller MLflow would serve the server key to is rejected outright."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = self._client().get("/gateway/proxy/my-ep/user-agent", headers=self._ODD_UA_HEADERS)
+
+        assert response.status_code == 401
+        assert "user_agents" not in response.json()
+
+    def test_missing_user_agent_returns_401(self):
+        """Test a credential with no User-Agent is not enough to bypass authentication."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = self._client().get("/gateway/proxy/my-ep/user-agent", headers={"Authorization": "Bearer upstream-token"})
+
+        assert response.status_code == 401
+
+    @patch("mlflow_oidc_auth.middleware.fastapi_permission_middleware.can_use_gateway_endpoint")
+    def test_authenticated_user_user_agent_is_untouched(self, mock_can_use):
+        """Test an authenticated caller keeps using the server-side key."""
+        mock_can_use.return_value = True
+        response = self._client(username="user@example.com").get("/gateway/proxy/my-ep/user-agent", headers=self._ODD_UA_HEADERS)
+
+        assert response.status_code == 200
+        assert response.json()["user_agents"] == ["weird-agent/9"]
+
+
+# ---------------------------------------------------------------------------
+# Integration tests: X-Forwarded-Prefix must not shift the authorized path
+# ---------------------------------------------------------------------------
+
+
+class TestForwardedPrefixCannotBypassAuthorization:
+    """Test that a trusted proxy's X-Forwarded-Prefix cannot move the routed path
+    out of reach of the permission middleware."""
+
+    _CLI_HEADERS = {"user-agent": "claude-cli/1.0.99 (external, cli)", "Authorization": "Bearer upstream-token"}
+    _PREFIX = {"X-Forwarded-Prefix": "/proxied"}
+
+    @pytest.fixture(autouse=True)
+    def _trust_proxy(self):
+        # Forwarded headers are honoured only from TRUSTED_PROXIES, so the prefix reaches the
+        # router only for a client connecting from one.
+        with patch.object(app_config, "TRUSTED_PROXIES", [_TRUSTED_PROXY_CIDR]):
+            yield
+
+    def test_unauthenticated_unlisted_endpoint_behind_prefix_returns_401(self):
+        """Test a prefix-shifted path to an unlisted endpoint is still rejected."""
+        client = TestClient(_create_app_with_auth(username=None, with_proxy_headers=True), client=_TRUSTED_PROXY_CLIENT)
+
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = client.get("/proxied/gateway/proxy/other-ep/models", headers={**self._CLI_HEADERS, **self._PREFIX})
+
+        assert response.status_code == 401
+
+    @patch("mlflow_oidc_auth.middleware.fastapi_permission_middleware.can_use_gateway_endpoint")
+    def test_authenticated_unauthorized_endpoint_behind_prefix_returns_403(self, mock_can_use):
+        """Test a prefix-shifted path still runs the per-endpoint permission check."""
+        mock_can_use.return_value = False
+        client = TestClient(
+            _create_app_with_auth(username="user@example.com", is_admin=False, with_proxy_headers=True),
+            client=_TRUSTED_PROXY_CLIENT,
+        )
+
+        response = client.get("/proxied/gateway/proxy/my-ep/models", headers=self._PREFIX)
+
+        assert response.status_code == 403
+        mock_can_use.assert_called_once_with("my-ep", "user@example.com")
+
+
+# ---------------------------------------------------------------------------
+# Integration tests: real AuthMiddleware + ProxyHeaders + permission middleware
+# ---------------------------------------------------------------------------
+
+
+def _create_app_with_real_auth_middleware():
+    """Wire the middleware in app.create_app's order: ProxyHeaders → Auth → Permission."""
+    from mlflow_oidc_auth.middleware.auth_middleware import AuthMiddleware
+    from mlflow_oidc_auth.middleware.fastapi_permission_middleware import (
+        add_fastapi_permission_middleware,
+    )
+    from mlflow_oidc_auth.middleware.proxy_headers_middleware import ProxyHeadersMiddleware
+
+    app = FastAPI()
+
+    @app.get("/gateway/proxy/{endpoint_name}/{path:path}")
+    async def gateway_proxy(endpoint_name: str, path: str):
+        return {"endpoint": endpoint_name, "path": path}
+
+    @app.get("/api/2.0/mlflow/permissions/users")
+    async def flask_style_route(request: Request):
+        return {"reached": True, "username": getattr(request.state, "username", None)}
+
+    add_fastapi_permission_middleware(app)
+    app.add_middleware(AuthMiddleware)
+    app.add_middleware(ProxyHeadersMiddleware)
+
+    return app
+
+
+class TestForwardedPrefixAgainstRealAuthMiddleware:
+    """A trusted proxy's X-Forwarded-Prefix changes the path the router dispatches on. A gateway
+    admission must hold only for that routed path, never carry over to the route a prefix selects."""
+
+    _CLI_HEADERS = {"user-agent": "claude-cli/1.0.99 (external, cli)", "Authorization": "Bearer upstream-token"}
+
+    @pytest.fixture(autouse=True)
+    def _trust_proxy(self):
+        with patch.object(app_config, "TRUSTED_PROXIES", [_TRUSTED_PROXY_CIDR]):
+            yield
+
+    def _client(self):
+        return TestClient(_create_app_with_real_auth_middleware(), raise_server_exceptions=False, client=_TRUSTED_PROXY_CLIENT)
+
+    def test_listed_endpoint_is_admitted_without_oidc_identity(self):
+        """Test the feature still works end to end through the real auth stack."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = self._client().get("/gateway/proxy/my-ep/models", headers=self._CLI_HEADERS)
+
+        assert response.status_code == 200
+        assert response.json() == {"endpoint": "my-ep", "path": "models"}
+
+    def test_prefix_cannot_divert_an_admitted_call_to_another_route(self):
+        """Test a prefix that reroutes an admitted gateway call elsewhere is rejected."""
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+            response = self._client().get(
+                "/gateway/proxy/my-ep/api/2.0/mlflow/permissions/users",
+                headers={**self._CLI_HEADERS, "X-Forwarded-Prefix": "/gateway/proxy/my-ep"},
+            )
+
+        assert response.status_code == 401
+        assert "reached" not in response.json()
+
+
+# ---------------------------------------------------------------------------
+# Integration tests: malformed bodies must not reach an unhandled exception
+# ---------------------------------------------------------------------------
+
+
+class TestMalformedBodyOnUnauthenticatedGatewayCall:
+    """Test that an unauthenticated caller cannot turn a bad body into a 500."""
+
+    _CLI_HEADERS = {"user-agent": "claude-cli/1.0.99 (external, cli)", "Authorization": "Bearer upstream-token"}
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"model": {"a": 1}},
+            {"model": ["x"]},
+            {"model": 123},
+            ["not", "a", "dict"],
+            "juststring",
+        ],
+    )
+    def test_malformed_body_returns_401(self, body):
+        """Test each malformed body is rejected with 401 rather than crashing."""
+        client = TestClient(_create_app_with_auth(username=None))
+
+        with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-model"])):
+            response = client.post("/gateway/openai/v1/chat/completions", json=body, headers=self._CLI_HEADERS)
+
+        assert response.status_code == 401
+
+    def test_unexpected_allowlist_failure_returns_401(self):
+        """Test an unexpected error in the allowlist check fails closed."""
+        client = TestClient(_create_app_with_auth(username=None))
+
+        with patch(
+            "mlflow_oidc_auth.middleware.fastapi_permission_middleware.is_end_user_auth_endpoint",
+            side_effect=RuntimeError("boom"),
+        ):
+            with patch("mlflow_oidc_auth.utils.gateway_passthrough.config", _config(["my-ep"])):
+                response = client.get("/gateway/proxy/my-ep/models", headers=self._CLI_HEADERS)
+
+        assert response.status_code == 401

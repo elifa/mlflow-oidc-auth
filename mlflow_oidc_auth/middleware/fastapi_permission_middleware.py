@@ -33,6 +33,13 @@ from mlflow_oidc_auth.middleware.skill_registry import (
     prepare_admin_skill_request,
 )
 from mlflow_oidc_auth.middleware.route_path import is_unprotected_route, routed_path
+from mlflow_oidc_auth.utils.gateway_passthrough import (
+    GATEWAY_PASSTHROUGH_SCOPE_KEY,
+    ROUTES_NEEDING_BODY,
+    allow_unauthenticated_gateway_call,
+    endpoint_name_from_path,
+    is_end_user_auth_endpoint,
+)
 from mlflow_oidc_auth.utils.permissions import can_use_gateway_endpoint
 from mlflow_oidc_auth.validators.job_submission import can_submit_job
 
@@ -40,37 +47,15 @@ logger = get_logger()
 
 
 # ---------------------------------------------------------------------------
-# Route patterns that need the request body to extract the endpoint name
-# (passthrough / chat-completion / embeddings / responses / messages)
+# Gateway routes
 # ---------------------------------------------------------------------------
-_ROUTES_NEEDING_BODY = frozenset(
-    (
-        "/gateway/mlflow/v1/chat/completions",
-        "/gateway/openai/v1/chat/completions",
-        "/gateway/openai/v1/embeddings",
-        "/gateway/openai/v1/responses",
-        "/gateway/anthropic/v1/messages",
-        # MLflow 3.17+: TypeSafe System One passthrough (mlflow.server.gateway_api)
-        "/gateway/typesafe/v1/systemone",
-    )
-)
+# The invocation routes and the endpoint names they carry are defined once, in
+# mlflow_oidc_auth.utils.gateway_passthrough, which AuthMiddleware shares.
 
 # MLflow 3.17+: OpenAI-compatible model discovery. Each listed model's ``id`` is a gateway endpoint
 # name; the list is narrowed to the endpoints the caller may USE (see
 # _filtered_gateway_models_response), as MLflow's own auth plugin does.
 _GATEWAY_MODELS_PATH = "/gateway/mlflow/v1/models"
-
-# Compiled patterns for Gemini routes that embed the endpoint name in the URL
-_GEMINI_GENERATE = re.compile(r"^/gateway/gemini/v1beta/models/([^/:]+):generateContent$")
-_GEMINI_STREAM = re.compile(r"^/gateway/gemini/v1beta/models/([^/:]+):streamGenerateContent$")
-
-# Pattern: /gateway/{endpoint_name}/mlflow/invocations
-_INVOCATIONS_RE = re.compile(r"^/gateway/([^/]+)/mlflow/invocations$")
-
-# Pattern: /gateway/proxy/{endpoint_name}/{path:path} — MLflow's raw provider passthrough
-# (mlflow.server.gateway_api.raw_proxy). The endpoint is the first segment after /proxy/; the rest
-# is the provider path, which — like Starlette's ``{path:path}`` — may be empty.
-_RAW_PROXY_RE = re.compile(r"^/gateway/proxy/([^/]+)/.*$")
 
 # MLflow's FastAPI job API (mlflow.server.job_api.job_api_router)
 _JOBS_PREFIX = "/ajax-api/3.0/jobs"
@@ -111,41 +96,61 @@ def _strip_client_credentials(request: Request, path: str) -> None:
     request.scope["headers"] = [(name, value) for name, value in request.scope.get("headers", []) if name.lower() not in drop]
 
 
+def _strip_session_cookie(request: Request) -> None:
+    """Remove the session cookie from a gateway call admitted without an OIDC identity.
+
+    Unlike ``_strip_client_credentials``, ``Authorization`` stays: such a caller holds no credential
+    of this plugin's, and the header carries its own provider credential, which MLflow forwards to
+    the provider in place of the endpoint's key.
+    """
+    request.scope["headers"] = [(name, value) for name, value in request.scope.get("headers", []) if name.lower() != b"cookie"]
+
+
 # ---------------------------------------------------------------------------
 # Endpoint-name extraction (mirrors upstream _extract_gateway_endpoint_name)
 # ---------------------------------------------------------------------------
 
 
-def _extract_gateway_endpoint_name(path: str, body: dict[str, Any] | None) -> str | None:
-    """Extract endpoint name from gateway routes.
+def _extract_gateway_endpoint_name(path: str, body: Any) -> str | None:
+    """Extract the target endpoint name from the URL, or from the body for routes carrying it there."""
+    if name := endpoint_name_from_path(path):
+        return name
 
-    Supports:
-    - ``/gateway/{endpoint_name}/mlflow/invocations``
-    - Passthrough routes (endpoint in request body as ``model``)
-    - Gemini routes (endpoint in URL path segment)
-    - ``/gateway/proxy/{endpoint_name}/{path}`` (raw provider passthrough)
-    """
-    # Pattern 1: /gateway/{endpoint_name}/mlflow/invocations
-    if match := _INVOCATIONS_RE.match(path):
-        return match.group(1)
+    if path in ROUTES_NEEDING_BODY and isinstance(body, dict):
+        model = body.get("model")
 
-    # Pattern 2-6: Passthrough routes (endpoint in request body as "model")
-    if path in _ROUTES_NEEDING_BODY:
-        if body:
-            return body.get("model")
-        return None
-
-    # Pattern 7-8: Gemini routes (endpoint in URL path)
-    if match := _GEMINI_GENERATE.match(path):
-        return match.group(1)
-    if match := _GEMINI_STREAM.match(path):
-        return match.group(1)
-
-    # Pattern 9: raw provider passthrough, endpoint in the first path segment after /proxy/
-    if match := _RAW_PROXY_RE.match(path):
-        return match.group(1)
+        return model if isinstance(model, str) else None
 
     return None
+
+
+async def _resolve_gateway_endpoint_name(path: str, request: Request) -> str | None:
+    """Resolve the target endpoint name, reading and caching the body when required."""
+    body: Any = None
+    if path in ROUTES_NEEDING_BODY and request.method not in ("GET", "HEAD"):
+        try:
+            body = await request.json()
+            # Starlette allows the body to be read only once.
+            request.state.cached_body = body
+        except Exception:
+            return None
+
+    return _extract_gateway_endpoint_name(path, body)
+
+
+async def _is_designated_end_user_auth_call(path: str, request: Request) -> bool:
+    """Check whether an unauthenticated gateway call targets a designated end-user-auth endpoint."""
+    try:
+        if not allow_unauthenticated_gateway_call(path, request.headers):
+            return False
+
+        endpoint_name = await _resolve_gateway_endpoint_name(path, request)
+
+        return endpoint_name is not None and is_end_user_auth_endpoint(endpoint_name)
+    except Exception:
+        logger.exception("Unauthenticated gateway check failed for path %s", path)
+
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -165,17 +170,7 @@ def _get_gateway_validator(
         return _get_require_authentication_validator()
 
     async def validator(username: str, request: Request) -> bool:
-        body: dict[str, Any] | None = None
-        if path in _ROUTES_NEEDING_BODY:
-            try:
-                body = await request.json()
-                # Cache parsed body so the downstream route handler can reuse it
-                # (Starlette request body can only be read once).
-                request.state.cached_body = body
-            except Exception:
-                return False
-
-        endpoint_name = _extract_gateway_endpoint_name(path, body)
+        endpoint_name = await _resolve_gateway_endpoint_name(path, request)
         if endpoint_name is None:
             logger.warning("Gateway validator: no endpoint name found in request path %s", path)
             return False
@@ -500,6 +495,18 @@ def add_fastapi_permission_middleware(app: FastAPI) -> None:
         path = routed_path(request.scope)
         username = getattr(request.state, "username", None)
 
+        # AuthMiddleware admitted a gateway call with no OIDC identity on the route alone, before
+        # the body naming the endpoint could be read. Finish that check here; everything else such
+        # a request could reach is refused.
+        if not username and request.scope.get(GATEWAY_PASSTHROUGH_SCOPE_KEY):
+            if await _is_designated_end_user_auth_call(path, request):
+                _strip_session_cookie(request)
+                return await call_next(request)
+
+            logger.info("Unauthenticated gateway call rejected for path %s", path)
+
+            return _authentication_required()
+
         # Find validator for this route — returns None for Flask-handled routes
         validator = _find_fastapi_validator(path)
         if validator is None:
@@ -524,6 +531,8 @@ def add_fastapi_permission_middleware(app: FastAPI) -> None:
 
         # Check authentication context (already set by AuthMiddleware)
         if not username:
+            logger.info("Unauthenticated request rejected for path %s", path)
+
             return _authentication_required()
 
         # Admins have full access — but their credentials must not reach a provider either.

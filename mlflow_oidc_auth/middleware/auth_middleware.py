@@ -41,6 +41,7 @@ from mlflow_oidc_auth.store import store
 from mlflow_oidc_auth.utils.group_detection import call_group_detection_plugin
 from mlflow_oidc_auth.group_patterns import BY_PATTERN, admitting_rule, normalize_group_values
 from mlflow_oidc_auth.utils.oidc_field_extraction import extract_username, extract_display_name, BEARER_TOKEN_SOURCE
+from mlflow_oidc_auth.utils.gateway_passthrough import GATEWAY_PASSTHROUGH_SCOPE_KEY, allow_unauthenticated_gateway_call
 from mlflow_oidc_auth.utils.service_accounts import INTERNAL_SOURCE
 
 logger = get_logger()
@@ -1135,6 +1136,16 @@ class AuthMiddleware(BaseHTTPMiddleware):
             # Proceed to the next middleware/handler
             return await call_next(request)
         else:
+            if allow_unauthenticated_gateway_call(path, request.headers):
+                # Recorded so fastapi_permission_middleware can finish this admission: routes
+                # naming their endpoint in the body are admitted here on the route alone.
+                request.scope[GATEWAY_PASSTHROUGH_SCOPE_KEY] = True
+                logger.debug(
+                    "Gateway call from a client supplying its own provider credentials; skipping OIDC authentication for %s",
+                    path,
+                )
+                return await call_next(request)
+
             # Authentication failed - for API routes return 401 JSON, else redirect to login
             logger.info(f"Authentication failed for {path}: {error_msg}")
             return await self._deny(request, path)
